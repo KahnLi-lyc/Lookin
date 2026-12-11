@@ -26,6 +26,8 @@
 @interface LKDetailUpdateRequest : NSObject
 
 @property(nonatomic, copy) NSArray<LookinStaticAsyncUpdateTasksPackage *> *packages;
+@property(nonatomic, strong) LKInspectableApp *app;
+@property(nonatomic, strong) RACSerialDisposable *subscription;
 /// 已经收到回复的 task 的数量（但受限于目前的设计，无法知道具体是哪些 task 收到了回复）
 /// detail 有 failureCode 时，也仍然会被算到 finishedTasksCount 里面
 @property(nonatomic, assign) NSInteger finishedTasksCount;
@@ -73,6 +75,8 @@
 @property(nonatomic, strong) NSMutableArray<LKDetailUpdateRequest *> *succeededRequests;
 /// 已经发送出去、尚未结束的 request
 @property(nonatomic, strong) LKDetailUpdateRequest *ongoingRequest;
+/// 用于判断延迟展示的错误是否仍属于当前这次更新。
+@property(nonatomic, assign) NSUInteger requestGeneration;
 
 @end
 
@@ -100,6 +104,13 @@
         @weakify(self);
         [[self dataSource].willReloadHierarchyInfo subscribeNext:^(id  _Nullable x) {
             @strongify(self);
+            [self endUpdating];
+            [self.succeededRequests removeAllObjects];
+        }];
+        [[RACObserve([LKAppsManager sharedInstance], inspectingApp) skip:1] subscribeNext:^(LKInspectableApp *app) {
+            @strongify(self);
+            // 设备切换或断开时，取消原设备的请求及其更新记录。
+            [self endUpdating];
             [self.succeededRequests removeAllObjects];
         }];
     }
@@ -123,12 +134,18 @@
 }
 
 - (void)endUpdating {
-    if (!self.ongoingRequest) {
+    self.requestGeneration++;
+    LKDetailUpdateRequest *request = self.ongoingRequest;
+    if (!request) {
         return;
     }
     NSLog(@"AsyncUpdate - endUpdating");
-    // 这句会触发 sendTasks 方法里的 completed 事件，进而导致 delegate 被通知
-    [InspectingApp cancelHierarchyDetailFetching];
+    // 先清除当前状态并取消订阅，防止同步或迟到的 completed 回调修改新请求。
+    self.ongoingRequest = nil;
+    [request.subscription dispose];
+    // 取消实际发起请求的设备，当前 inspectingApp 可能已经改变。
+    [request.app cancelHierarchyDetailFetching];
+    [self notifyTasksCountToDelegate];
 }
 
 - (NSArray<LookinStaticAsyncUpdateTask *> *)makeMaximumTasks {
@@ -347,61 +364,83 @@
     [self endUpdating];
     
     NSArray<LookinStaticAsyncUpdateTasksPackage *> *packages = [self _makePackagesFromTasks:newTasks];
-    self.ongoingRequest = [LKDetailUpdateRequest new];
-    self.ongoingRequest.packages = packages;
-    
+    LKDetailUpdateRequest *request = [LKDetailUpdateRequest new];
+    request.packages = packages;
+    request.app = app;
+    request.subscription = [RACSerialDisposable new];
+    self.ongoingRequest = request;
+    NSUInteger generation = self.requestGeneration;
+
     [self notifyTasksCountToDelegate];
-    
+    if (self.ongoingRequest != request) {
+        return;
+    }
     NSLog(@"AsyncUpdate - Will send %@ tasks.", @(newTasks.count));
-    
+
     @weakify(self);
-    [[app fetchHierarchyDetailWithTaskPackages:packages] subscribeNext:^(NSArray<LookinDisplayItemDetail *> *details) {
+    request.subscription.disposable = [[app fetchHierarchyDetailWithTaskPackages:packages] subscribeNext:^(NSArray<LookinDisplayItemDetail *> *details) {
         @strongify(self);
-        [details enumerateObjectsUsingBlock:^(LookinDisplayItemDetail * _Nonnull detail, NSUInteger idx, BOOL * _Nonnull stop) {
-            if (detail.failureCode == -1) {
-                self.ongoingRequest.failedTasksCount += 1;
-            } else {
-                [[LKStaticHierarchyDataSource sharedInstance] modifyWithDisplayItemDetail:detail];
+        // 每个回调只处理自己发起的请求。更新图层时也可能同步触发另一次请求。
+        for (LookinDisplayItemDetail *detail in details) {
+            if (self.ongoingRequest != request) {
+                return;
             }
-        }];
-        self.ongoingRequest.finishedTasksCount += details.count;
-        [self notifyTasksCountToDelegate];
-        
+            if (detail.failureCode == -1) {
+                request.failedTasksCount += 1;
+            } else {
+                [self.dataSource modifyWithDisplayItemDetail:detail];
+            }
+            request.finishedTasksCount += 1;
+        }
+        if (self.ongoingRequest == request) {
+            [self notifyTasksCountToDelegate];
+        }
     } error:^(NSError * _Nullable error) {
         @strongify(self);
+        if (self.ongoingRequest != request) {
+            return;
+        }
         self.ongoingRequest = nil;
+        [request.subscription dispose];
         [self notifyTasksCountToDelegate];
-        
-        NSString *msgTitle = [NSString stringWithFormat:NSLocalizedString(@"Request timeout, layer data transmission failed.", nil)];
+
+        if ([error.domain isEqualToString:LookinErrorDomain] && error.code == LookinErrCode_Discard) {
+            return;
+        }
+        NSString *msgTitle = NSLocalizedString(@"Request timeout, layer data transmission failed.", nil);
         NSString *msgDetail = NSLocalizedString(@"Perhaps your iOS app is paused with breakpoint in Xcode, blocked by other tasks in main thread, or moved to background state.\nToo large screenshots may also lead to this error.", nil);
         error = LookinErrorMake(msgTitle, msgDetail);
         [[RACScheduler mainThreadScheduler] afterDelay:1 schedule:^{
-            // 此时可能 StaticViewController 还没来得及被初始化导致错误 tips 显示不出来，所以稍等一下
-            [self.delegate detailUpdateReceivedError:error];
-        }];
-    } completed:^{
-        // 注意，用户手动取消请求后，也会走到这里
-        @strongify(self);
-        if (self.ongoingRequest) {
-            BOOL userCancel = (self.ongoingRequest.tasksTotalCount > self.ongoingRequest.finishedTasksCount);
-            if (!userCancel) {
-                [self.succeededRequests addObject:self.ongoingRequest];
-            }
-            
-            if (self.ongoingRequest.failedTasksCount > 0) {
-                NSError *error = LookinErrorMake(NSLocalizedString(@"Some layer data failed to transmit.", nil), NSLocalizedString(@"It may be due to changes in the layer structure within the iOS app. You can try reloading the entire structure in Lookin.", nil));
+            // 视图可能尚未初始化，延迟显示错误，但设备或快照改变后丢弃旧提示。
+            if (self.requestGeneration == generation) {
                 [self.delegate detailUpdateReceivedError:error];
             }
-            
-            self.ongoingRequest = nil;
-        } else {
-            NSAssert(NO, @"");
+        }];
+    } completed:^{
+        @strongify(self);
+        if (self.ongoingRequest != request) {
+            return;
         }
+        BOOL finished = request.finishedTasksCount >= request.tasksTotalCount;
+        if (finished) {
+            [self.succeededRequests addObject:request];
+        }
+        // 在通知 UI 之前结束本次请求，避免重入时错误地清除新请求。
+        self.ongoingRequest = nil;
+        [request.subscription dispose];
         [self notifyTasksCountToDelegate];
-        [LKPerformanceReporter.sharedInstance didComplete];
-        
-        if (completionBlock) {
-            completionBlock();
+        if (self.requestGeneration != generation || !finished) {
+            return;
+        }
+        if (request.failedTasksCount > 0) {
+            NSError *error = LookinErrorMake(NSLocalizedString(@"Some layer data failed to transmit.", nil), NSLocalizedString(@"It may be due to changes in the layer structure within the iOS app. You can try reloading the entire structure in Lookin.", nil));
+            [self.delegate detailUpdateReceivedError:error];
+        }
+        if (self.requestGeneration == generation) {
+            [LKPerformanceReporter.sharedInstance didComplete];
+            if (completionBlock) {
+                completionBlock();
+            }
         }
     }];
 }

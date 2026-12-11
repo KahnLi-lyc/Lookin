@@ -55,7 +55,7 @@ NSString *const LKInspectingAppDidEndNotificationName = @"LKInspectingAppDidEndN
             LookinAppInfo *targetAppInfo = self.inspectingApp.appInfo;
             self.inspectingApp = nil;
             
-            RACSignal *signal = [[[RACSignal interval:3 onScheduler:[RACScheduler scheduler]] takeUntil:self.willConnectToApp] flattenMap:^__kindof RACSignal * _Nullable(NSDate * _Nullable value) {
+            RACSignal *signal = [[[RACSignal interval:3 onScheduler:[RACScheduler mainThreadScheduler]] takeUntil:self.willConnectToApp] flattenMap:^__kindof RACSignal * _Nullable(NSDate * _Nullable value) {
                 return [self _fetchInspectableAppWithSimilarInfo:targetAppInfo];
             }];
             return signal;

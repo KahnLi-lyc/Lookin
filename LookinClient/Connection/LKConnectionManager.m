@@ -82,6 +82,8 @@ static NSIndexSet * PushFrameTypeList() {
 
 @property(nonatomic, copy) NSArray<LKSimulatorConnectionPort *> *allSimulatorPorts;
 @property(nonatomic, strong) NSMutableArray<LKUSBConnectionPort *> *allUSBPorts;
+/// 请求状态和 Peertalk 回调都在主线程维护，tag 由此处统一分配。
+@property(nonatomic, assign) uint32_t nextRequestTag;
 
 @end
 
@@ -245,7 +247,9 @@ static NSIndexSet * PushFrameTypeList() {
 }
 
 - (RACSignal *)requestWithType:(unsigned int)requestType data:(NSObject *)requestData channel:(Lookin_PTChannel *)channel {
-    return [RACSignal createSignal:^RACDisposable * _Nullable(id<RACSubscriber>  _Nonnull subscriber) {
+    return [[RACSignal createSignal:^RACDisposable * _Nullable(id<RACSubscriber>  _Nonnull subscriber) {
+        // Ping 和真正的请求共用同一订阅生命周期，取消后不能继续发送请求。
+        RACCompoundDisposable *lifetime = [RACCompoundDisposable compoundDisposable];
         //        NSLog(@"LookinClient, level1 - will ping for request:%@, port:%@", @(type), @(channel.portNumber));
         NSTimeInterval timeoutInterval;
         if (requestType == LookinRequestTypeApp) {
@@ -255,7 +259,10 @@ static NSIndexSet * PushFrameTypeList() {
             timeoutInterval = 2;
         }
         
-        [self _requestWithType:LookinRequestTypePing channel:channel data:nil timeoutInterval:timeoutInterval succ:^(LookinConnectionResponseAttachment *pingResponse) {
+        [self _requestWithType:LookinRequestTypePing channel:channel data:nil timeoutInterval:timeoutInterval lifetime:lifetime succ:^(LookinConnectionResponseAttachment *pingResponse) {
+            if (lifetime.isDisposed) {
+                return;
+            }
             // ping 成功了
             // NSLog(@"LookinClient, level1 - ping succ, will send request:%@, port:%@", @(type), @(channel.portNumber));
             NSError *versionErr = [self _checkServerVersionWithResponse:pingResponse];
@@ -264,7 +271,7 @@ static NSIndexSet * PushFrameTypeList() {
                 [subscriber sendError:versionErr];
             } else {
                 // 没问题，开始发真正请求
-                [self _requestWithType:requestType channel:channel data:requestData timeoutInterval:5 succ:^(id responseData) {
+                [self _requestWithType:requestType channel:channel data:requestData timeoutInterval:5 lifetime:lifetime succ:^(id responseData) {
                     RACTuple *tupleResult = [RACTuple tupleWithObjects:responseData, channel, nil];
                     [subscriber sendNext:tupleResult];
                 } fail:^(NSError *error) {
@@ -279,8 +286,8 @@ static NSIndexSet * PushFrameTypeList() {
             [subscriber sendError:error];
             
         } completion:nil];
-        return nil;
-    }];
+        return lifetime;
+    }] subscribeOn:[RACScheduler mainThreadScheduler]];
 }
 
 - (NSError *)_checkServerVersionWithResponse:(LookinConnectionResponseAttachment *)pingResponse {
@@ -309,9 +316,11 @@ static NSIndexSet * PushFrameTypeList() {
 
 #pragma mark - Private
 
-- (void)_requestWithType:(unsigned int)requestType channel:(Lookin_PTChannel *)channel data:(NSObject *)data timeoutInterval:(NSTimeInterval)timeoutInterval succ:(void (^)(id data))succBlock fail:(void (^)(NSError *error))failBlock completion:(void (^)(void))completionBlock {
+- (void)_requestWithType:(unsigned int)requestType channel:(Lookin_PTChannel *)channel data:(NSObject *)data timeoutInterval:(NSTimeInterval)timeoutInterval lifetime:(RACCompoundDisposable *)lifetime succ:(void (^)(id data))succBlock fail:(void (^)(NSError *error))failBlock completion:(void (^)(void))completionBlock {
+    if (lifetime.isDisposed) {
+        return;
+    }
     if (!channel) {
-        NSAssert(NO, @"");
         if (failBlock) {
             failBlock(LookinErr_Inner);
         }
@@ -329,20 +338,25 @@ static NSIndexSet * PushFrameTypeList() {
             return (obj.type == requestType);
         }];
         [requestsToBeDiscarded enumerateObjectsUsingBlock:^(LKConnectionRequest * _Nonnull obj, BOOL * _Nonnull stop) {
+            [self _removeRequest:obj fromChannel:channel];
             if (obj.failBlock) {
                 NSError *error = [NSError errorWithDomain:LookinErrorDomain code:LookinErrCode_Discard userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"The request is discarded due to a newer same request.", nil)}];
                 obj.failBlock(error);
             }
-            [obj endTimeoutCount];
-            [channel.activeRequests removeObject:obj];
-            
             NSLog(@"LookinClient - will discard request, type:%@, tag:%@", @(obj.type), @(obj.tag));
         }];
     }
     
+    if (lifetime.isDisposed) {
+        return;
+    }
     LKConnectionRequest *request = [[LKConnectionRequest alloc] init];
     request.type = requestType;
-    request.tag = (uint32_t)[[NSDate date] timeIntervalSince1970];
+    // 秒级时间戳会让同一秒内的刷新共享 tag，迟到的回复可能匹配到新请求。
+    if (++self.nextRequestTag == 0) {
+        self.nextRequestTag++;
+    }
+    request.tag = self.nextRequestTag;
     request.succBlock = succBlock;
     request.failBlock = failBlock;
     request.completionBlock = completionBlock;
@@ -351,8 +365,9 @@ static NSIndexSet * PushFrameTypeList() {
     request.timeoutBlock = ^(LKConnectionRequest *selfRequest) {
         @strongify(channel);
         NSError *error = [NSError errorWithDomain:LookinErrorDomain code:LookinErrCode_Timeout userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Request timeout", nil), NSLocalizedRecoverySuggestionErrorKey:LookinErrorText_Timeout}];
-        selfRequest.failBlock(error);
-        [channel.activeRequests removeObject:selfRequest];
+        if ([self _removeRequest:selfRequest fromChannel:channel] && selfRequest.failBlock) {
+            selfRequest.failBlock(error);
+        }
     };
     
     LookinConnectionAttachment *attachment = [LookinConnectionAttachment new];
@@ -362,33 +377,56 @@ static NSIndexSet * PushFrameTypeList() {
     if (archiveError) {
         NSAssert(NO, @"");
     }
-    [channel sendFrameOfType:requestType tag:request.tag withPayload:payload callback:^(NSError *error) {
-//        NSLog(@"LookinClient - sendRequest, type:%@", @(requestType));
-        if (error) {
-            if (failBlock) {
-                NSError *error = [NSError errorWithDomain:LookinErrorDomain code:LookinErrCode_PeerTalk userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"The operation failed due to an inner error.", nil)}];
-                failBlock(error);
-            }
+    // 发送完成回调可能晚于取消或首个响应，先登记请求并开始超时计时。
+    if (!channel.activeRequests) {
+        channel.activeRequests = [NSMutableSet set];
+    }
+    [channel.activeRequests addObject:request];
+    [request resetTimeoutCount];
+
+    @weakify(request);
+    [lifetime addDisposable:[RACDisposable disposableWithBlock:^{
+        @strongify(channel, request);
+        if (!request) {
+            return;
+        }
+        void (^remove)(void) = ^{
+            [self _removeRequest:request fromChannel:channel];
+        };
+        if ([NSThread isMainThread]) {
+            remove();
         } else {
-            // 成功发出了该 request
-            if (!channel.activeRequests) {
-                channel.activeRequests = [NSMutableSet set];
-            }
-            [channel.activeRequests addObject:request];
-            [request resetTimeoutCount];
+            dispatch_async(dispatch_get_main_queue(), remove);
+        }
+    }]];
+    if (lifetime.isDisposed) {
+        return;
+    }
+    [channel sendFrameOfType:requestType tag:request.tag withPayload:payload callback:^(NSError *error) {
+        if (error && [self _removeRequest:request fromChannel:channel] && failBlock) {
+            NSError *sendError = [NSError errorWithDomain:LookinErrorDomain code:LookinErrCode_PeerTalk userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"The operation failed due to an inner error.", nil)}];
+            failBlock(sendError);
         }
     }];
+}
+
+/// 终止事件先移除请求，再通知订阅者，避免同步重入或迟到回调重复结束。
+- (BOOL)_removeRequest:(LKConnectionRequest *)request fromChannel:(Lookin_PTChannel *)channel {
+    if (![channel.activeRequests containsObject:request]) {
+        return NO;
+    }
+    [request endTimeoutCount];
+    [channel.activeRequests removeObject:request];
+    return YES;
 }
 
 - (void)cancelRequestWithType:(unsigned int)requestType channel:(Lookin_PTChannel *)channel {
     LKConnectionRequest *activeRequest = [channel.activeRequests lookin_firstFiltered:^BOOL(LKConnectionRequest *obj) {
         return obj.type == requestType;
     }];
-    if (!activeRequest) {
+    if (!activeRequest || ![self _removeRequest:activeRequest fromChannel:channel]) {
         return;
     }
-    [activeRequest endTimeoutCount];
-    [channel.activeRequests removeObject:activeRequest];
     if (activeRequest.completionBlock) {
         activeRequest.completionBlock();
     }
@@ -474,9 +512,7 @@ static NSIndexSet * PushFrameTypeList() {
     if (attachment.appIsInBackground) {
         // app 处于后台模式
         
-        [activeRequest endTimeoutCount];
-        [channel.activeRequests removeObject:activeRequest];
-
+        [self _removeRequest:activeRequest fromChannel:channel];
         if (activeRequest.failBlock) {
             NSError *error = [NSError errorWithDomain:LookinErrorDomain code:LookinErrCode_PingFailForBackgroundState userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"The operation failed because target iOS app has entered to the background state.", nil)}];
             activeRequest.failBlock(error);
@@ -490,7 +526,11 @@ static NSIndexSet * PushFrameTypeList() {
     if (activeRequest.succBlock) {
         activeRequest.succBlock(attachment);
     }
-    
+    // sendNext 可能同步触发刷新、取消或错误；已经结束的请求不再重置超时或发送 completed。
+    if (![channel.activeRequests containsObject:activeRequest]) {
+        return;
+    }
+
     static NSUInteger dataSize = 0;
     static CFTimeInterval startTime = 0;
     if (activeRequest.receivedDataCount == 0) {
@@ -510,8 +550,7 @@ static NSIndexSet * PushFrameTypeList() {
     }
     
     if (hasReceivedAllResponses) {
-        [activeRequest endTimeoutCount];
-        [channel.activeRequests removeObject:activeRequest];
+        [self _removeRequest:activeRequest fromChannel:channel];
         if (activeRequest.completionBlock) {
             activeRequest.completionBlock();
         }
@@ -542,8 +581,17 @@ static NSIndexSet * PushFrameTypeList() {
             port.connectedChannel = nil;
         }
     }];
+    // 断开时先停止全部计时，再通知设备切换和剩余订阅者。
+    NSSet<LKConnectionRequest *> *requests = channel.activeRequests.copy;
+    for (LKConnectionRequest *request in requests) {
+        [self _removeRequest:request fromChannel:channel];
+    }
     [self.channelWillEnd sendNext:channel];
-    
+    for (LKConnectionRequest *request in requests) {
+        if (request.failBlock) {
+            request.failBlock(LookinErr_NoConnect);
+        }
+    }
     [channel close];
 }
 
